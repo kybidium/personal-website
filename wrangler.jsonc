@@ -1,12 +1,16 @@
 {
   // Static Astro site served by a Cloudflare Worker. `npm run build` writes dist/.
+  // worker.js only runs for /works* (password-gated videos in R2); everything else is static.
   "name": "luisojeda",
+  "main": "worker.js",
   "compatibility_date": "2026-11-04",
   "compatibility_flags": ["global_fetch_strictly_public"],
   "assets": {
     "directory": "./dist",
-    "not_found_handling": "404-page"
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/works", "/works/*"]
   },
+  "r2_buckets": [{ "binding": "WORKS", "bucket_name": "luisojeda-works" }],
   "routes": [
     { "pattern": "luisojeda.org", "custom_domain": true },
     { "pattern": "www.luisojeda.org", "custom_domain": true }
