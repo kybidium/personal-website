@@ -1,4 +1,4 @@
-// Everything except /works* is served straight from dist/ (see run_worker_first in wrangler.jsonc).
+// Everything except /works* and /admin/api/* is served straight from dist/ (see run_worker_first in wrangler.jsonc).
 // /works is a password-gated video library backed by the private R2 bucket `luisojeda-works`:
 //   videos/<file>.mp4   the videos (customMetadata: title, duration, date)
 //   posters/<title>.jpg poster frames
@@ -14,6 +14,8 @@ export default {
     if (!env.WORKS_PASSWORD) throw new Error("WORKS_PASSWORD secret is not set");
     const url = new URL(req.url);
     const path = decodeURIComponent(url.pathname);
+
+    if (path.startsWith("/admin/api/")) return adminApi(req, env, path);
 
     if (path.startsWith("/works/_upload")) return upload(req, env, url);
 
@@ -78,6 +80,140 @@ async function login(req, env) {
       "set-cookie": `${COOKIE}=${await token(env)}; Path=/works; Max-Age=${MONTH}; HttpOnly; Secure; SameSite=Lax`,
     },
   });
+}
+
+// ---- /admin/api: write blog posts from the browser ---------------------------
+// Posts live in git (src/content/blog/<slug>.md). Saving commits to GitHub through the
+// contents API; the push triggers Cloudflare's build, so changes go live in about a minute.
+// Secrets: ADMIN_PASSWORD (login), GITHUB_TOKEN (fine-grained PAT, this repo, Contents: write).
+
+const ADMIN_COOKIE = "admin";
+const BLOG_PATH = "src/content/blog";
+
+async function adminToken(env) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(env.ADMIN_PASSWORD),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("admin-v1"));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function adminAuthed(req, env) {
+  const cookie = req.headers.get("cookie") || "";
+  const got = cookie.match(new RegExp(`(?:^|;\\s*)${ADMIN_COOKIE}=([0-9a-f]+)`))?.[1];
+  return !!got && safeEqual(got, await adminToken(env));
+}
+
+const jsonError = (status, error) => Response.json({ error }, { status, headers: { "cache-control": "no-store" } });
+
+async function adminApi(req, env, path) {
+  if (!env.ADMIN_PASSWORD || !env.GITHUB_TOKEN) {
+    return jsonError(503, "Writing isn't set up yet: the ADMIN_PASSWORD and GITHUB_TOKEN secrets are missing.");
+  }
+  // Writes must be same-origin JSON, so a form or link on another site can't trigger them.
+  if (req.method !== "GET") {
+    const origin = req.headers.get("origin");
+    if (origin && origin !== new URL(req.url).origin) return jsonError(403, "Cross-origin request refused");
+    if (!(req.headers.get("content-type") || "").startsWith("application/json")) {
+      return jsonError(415, "Expected JSON");
+    }
+  }
+
+  if (path === "/admin/api/login" && req.method === "POST") {
+    const { password } = await req.json();
+    if (!safeEqual(String(password || ""), env.ADMIN_PASSWORD)) return jsonError(401, "Wrong password.");
+    return Response.json({ ok: true }, {
+      headers: { "set-cookie": `${ADMIN_COOKIE}=${await adminToken(env)}; Path=/admin; Max-Age=${MONTH}; HttpOnly; Secure; SameSite=Strict` },
+    });
+  }
+  if (path === "/admin/api/logout" && req.method === "POST") {
+    return Response.json({ ok: true }, { headers: { "set-cookie": `${ADMIN_COOKIE}=; Path=/admin; Max-Age=0` } });
+  }
+
+  if (!(await adminAuthed(req, env))) return jsonError(401, "Not logged in");
+
+  if (path === "/admin/api/posts" && req.method === "GET") {
+    const res = await github(env, `contents/${BLOG_PATH}`);
+    if (res.status === 404) return Response.json([]);
+    const files = (await res.json()).filter((f) => f.type === "file" && f.name.endsWith(".md"));
+    const posts = await Promise.all(
+      files.map(async (f) => {
+        const text = await (await github(env, `contents/${f.path}`, { raw: true })).text();
+        const fm = frontmatter(text);
+        return { slug: f.name.slice(0, -3), title: fm.title || f.name, date: fm.date || "", draft: fm.draft === "true" };
+      }),
+    );
+    return Response.json(posts.sort((a, b) => b.date.localeCompare(a.date)), { headers: { "cache-control": "no-store" } });
+  }
+
+  const m = path.match(/^\/admin\/api\/posts\/([a-z0-9][a-z0-9-]{0,79})$/);
+  if (!m) return jsonError(404, "Not found");
+  const file = `${BLOG_PATH}/${m[1]}.md`;
+
+  if (req.method === "GET") {
+    const res = await github(env, `contents/${file}`);
+    if (res.status === 404) return jsonError(404, "No such post");
+    const meta = await res.json();
+    const bytes = Uint8Array.from(atob(meta.content.replace(/\n/g, "")), (c) => c.charCodeAt(0));
+    return Response.json({ content: new TextDecoder().decode(bytes), sha: meta.sha }, { headers: { "cache-control": "no-store" } });
+  }
+  if (req.method === "PUT") {
+    const { content, sha } = await req.json();
+    if (typeof content !== "string" || !content.startsWith("---\n")) return jsonError(400, "Post must start with frontmatter");
+    let bin = "";
+    for (const b of new TextEncoder().encode(content)) bin += String.fromCharCode(b);
+    const res = await github(env, `contents/${file}`, {
+      method: "PUT",
+      body: { message: `${sha ? "Update" : "Add"} post: ${m[1]}`, content: btoa(bin), ...(sha ? { sha } : {}) },
+    });
+    // 409/422: someone else changed the file since it was opened, or it already exists.
+    if (res.status === 409 || res.status === 422) return jsonError(409, "This post changed elsewhere (or already exists). Reload it before saving.");
+    return Response.json({ sha: (await res.json()).content.sha });
+  }
+  if (req.method === "DELETE") {
+    const { sha } = await req.json();
+    if (!sha) return jsonError(400, "Missing sha");
+    await github(env, `contents/${file}`, { method: "DELETE", body: { message: `Delete post: ${m[1]}`, sha } });
+    return Response.json({ ok: true });
+  }
+  return jsonError(405, "Method not allowed");
+}
+
+// Calls the GitHub REST API for this repo. Throws on unexpected errors so they show up in logs.
+async function github(env, endpoint, { method = "GET", body, raw = false } = {}) {
+  const repo = env.GITHUB_REPO || "kybidium/personal-website";
+  const branch = env.GITHUB_BRANCH || "main";
+  const url = `https://api.github.com/repos/${repo}/${endpoint}` + (method === "GET" ? `?ref=${branch}` : "");
+  const res = await fetch(url, {
+    method,
+    headers: {
+      authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
+      "user-agent": "luisojeda-admin",
+      "x-github-api-version": "2022-11-28",
+      ...(body ? { "content-type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify({ ...body, branch }) : undefined,
+  });
+  if (!res.ok && ![404, 409, 422].includes(res.status)) {
+    throw new Error(`GitHub ${method} ${endpoint} -> ${res.status}: ${await res.text()}`);
+  }
+  return res;
+}
+
+// Reads simple `key: value` frontmatter (what the editors write); quotes are stripped.
+function frontmatter(text) {
+  const block = text.match(/^---\n([\s\S]*?)\n---/)?.[1] || "";
+  const out = {};
+  for (const line of block.split("\n")) {
+    const kv = line.match(/^(\w+):\s*(.*)$/);
+    if (kv) out[kv[1]] = kv[2].replace(/^"(.*)"$/, "$1").replace(/\\"/g, '"');
+  }
+  return out;
 }
 
 // ---- R2 ---------------------------------------------------------------------
